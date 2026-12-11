@@ -18,7 +18,8 @@ SERVICE = "jusnity-receipt-lookup-lab"
 VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# 検知のしきい値：同じ相手の拒否が ALERT_WINDOW 秒に ALERT_THRESHOLD 回以上
+# 検知のしきい値：同じ相手の拒否が ALERT_WINDOW_SECONDS 秒に ALERT_THRESHOLD 回以上
+ALERT_WINDOW_SECONDS = 60
 ALERT_THRESHOLD = 5
 
 app = FastAPI(title="Demo job board receipt lookup lab", docs_url=None, redoc_url=None, openapi_url=None)
@@ -48,7 +49,7 @@ def member_from_auth(conn, authorization: Optional[str]):
 
 
 def parse_receipt_no(raw: Optional[str]) -> Optional[int]:
-    if raw is None or not raw.isdigit() or len(raw) > 9:
+    if raw is None or not raw.isascii() or not raw.isdigit() or len(raw) > 9:
         return None
     return int(raw)
 
@@ -71,21 +72,21 @@ def maybe_alert(conn, actor_member_id: Optional[int], ip: str) -> None:
         actor_ref = "member:%d" % actor_member_id
         n = conn.execute(
             "SELECT count(*) AS n FROM lookup_audit_logs WHERE actor_member_id = %s"
-            " AND decision LIKE 'denied%%' AND created_at > now() - interval '60 seconds'",
-            (actor_member_id,),
+            " AND decision LIKE 'denied%%' AND created_at > now() - make_interval(secs => %s)",
+            (actor_member_id, ALERT_WINDOW_SECONDS),
         ).fetchone()["n"]
     else:
         actor_ref = "ip:%s" % ip
         n = conn.execute(
             "SELECT count(*) AS n FROM lookup_audit_logs WHERE actor_member_id IS NULL AND client_ip = %s"
-            " AND decision LIKE 'denied%%' AND created_at > now() - interval '60 seconds'",
-            (ip,),
+            " AND decision LIKE 'denied%%' AND created_at > now() - make_interval(secs => %s)",
+            (ip, ALERT_WINDOW_SECONDS),
         ).fetchone()["n"]
     if n < ALERT_THRESHOLD:
         return
     recent = conn.execute(
-        "SELECT 1 FROM security_alerts WHERE actor_ref = %s AND created_at > now() - interval '60 seconds'",
-        (actor_ref,),
+        "SELECT 1 FROM security_alerts WHERE actor_ref = %s AND created_at > now() - make_interval(secs => %s)",
+        (actor_ref, ALERT_WINDOW_SECONDS),
     ).fetchone()
     if recent:
         return
@@ -97,13 +98,13 @@ def maybe_alert(conn, actor_member_id: Optional[int], ip: str) -> None:
 
 def record(conn, actor_member_id: Optional[int], endpoint_kind: str, target_ref: str, decision: str, ip: str) -> None:
     # 記録にはメールアドレス・トークン・氏名を入れない（受付番号と判定だけ）
-    conn.execute(  # LAB-L4-AUDIT
+    conn.execute(
         "INSERT INTO lookup_audit_logs (actor_member_id, endpoint_kind, target_ref, decision, client_ip)"
         " VALUES (%s, %s, %s, %s, %s)",
         (actor_member_id, endpoint_kind, target_ref, decision, ip),
     )
     if decision.startswith("denied"):
-        maybe_alert(conn, actor_member_id, ip)  # LAB-L4-ALERT
+        maybe_alert(conn, actor_member_id, ip)
 
 
 def target_of(receipt_no: Optional[int]) -> str:
@@ -145,7 +146,7 @@ def get_receipt(receipt_no: str, request: Request, authorization: Optional[str] 
         if not member:
             record(conn, None, "receipt_detail", target_of(rno), "denied_unauthenticated", ip)
             return unauthorized()
-        row = fetch_owned_receipt(conn, member["member_id"], rno)  # LAB-L1
+        row = fetch_owned_receipt(conn, member["member_id"], rno)
         if not row:
             record(conn, member["member_id"], "receipt_detail", target_of(rno), "denied_not_found", ip)
             return not_found()
@@ -162,7 +163,7 @@ def legacy_receipt_status(request: Request, receipt_no: Optional[str] = None, au
         if not member:
             record(conn, None, "receipt_status_legacy", target_of(rno), "denied_unauthenticated", ip)
             return unauthorized()
-        row = fetch_owned_receipt(conn, member["member_id"], rno)  # LAB-L2
+        row = fetch_owned_receipt(conn, member["member_id"], rno)
         if not row:
             record(conn, member["member_id"], "receipt_status_legacy", target_of(rno), "denied_not_found", ip)
             return not_found()
@@ -171,12 +172,15 @@ def legacy_receipt_status(request: Request, receipt_no: Optional[str] = None, au
 
 
 @app.get("/api/me/receipts")
-def my_receipts(authorization: Optional[str] = Header(default=None)):
+def my_receipts(request: Request, authorization: Optional[str] = Header(default=None)):
+    ip = client_ip(request)
     with db() as conn:
         member = member_from_auth(conn, authorization)
         if not member:
+            record(conn, None, "receipt_list", "member:self", "denied_unauthenticated", ip)
             return unauthorized()
         rows = conn.execute(
             RECEIPT_SQL + " WHERE r.member_id = %s ORDER BY r.receipt_no", (member["member_id"],)
         ).fetchall()
+        record(conn, member["member_id"], "receipt_list", "member:self", "allowed", ip)
     return JSONResponse({"receipts": rows}, headers=NO_STORE)
